@@ -237,7 +237,7 @@ func (a *app) settingsSidebar() {
 				iconButton(iconX, 11, ink.muted, "清除搜索").Style(square(22)).OnClick(func() { v.query = "" })
 			})
 		})
-		ui.ScrollView().Style(style.Grow(1)).Style(style.MinHeight(0)).Style(style.Gap(2)).Style(style.Margin(0, -6, 0, -6)).Style(style.Padding(0, 6)).Children(func() {
+		barBeside(ui.ScrollView().Style(style.Grow(1)).Style(style.MinHeight(0)).Style(style.Gap(2)).Style(style.Margin(0, 0, 0, -6)).Style(style.Padding(0, 0, 0, 6)), 12).Children(func() {
 			by(func() [4]string {
 				name := "-"
 				if a.profile != nil {
@@ -251,8 +251,10 @@ func (a *app) settingsSidebar() {
 
 // settingsNavItems are the categories: who listens first, as a card,
 // then the rest, each with its icon on a small square, the accent's
-// where it is the one chosen.
+// where it is the one chosen. The pill behind that one slides from the one
+// chosen before, its icon's colors turning with it, as in the sidebar.
 func (a *app) settingsNavItems(ink paneInk) {
+	turns := ui.Animate(&ui.Transition{Colors: true, Animation: navMotion(a.motion)})
 	for i, category := range settingsCategories {
 		selected := now(func() bool { return a.settingsView.tab == settingsCategory(i) && !a.settingsView.searching() })
 		account := settingsCategory(i) == settingsAccount
@@ -263,13 +265,14 @@ func (a *app) settingsNavItems(ink paneInk) {
 		if account {
 			button.Style(style.Padding(8, 10)).Style(style.Radius(14)).Style(style.Margin(0, 0, 12, 0))
 		} else {
-			button.Style(style.Height(36)).Style(style.PaddingX(8)).Style(style.Radius(8))
+			button.Style(style.Height(settingsRowHeight)).Style(style.PaddingX(8)).Style(style.Radius(8))
 			if category.gap {
 				button.Style(style.Margin(12, 0, 0, 0))
 			}
 		}
-		button.Style(style.When(func() bool { return !selected() }, style.Hover(style.Background(ink.hover.Alpha(.6)))), style.When(selected, style.Background(ink.press)), style.TextColor(ink.text))
+		button.Style(style.Background(style.Transparent), style.When(func() bool { return !selected() }, style.Hover(style.Background(ink.hover.Alpha(.6)))), style.TextColor(ink.text), turnColors)
 		button.Children(func() {
+			ui.Show(selected, func() { a.settingsNavPill(ink) })
 			if account {
 				name, sub := "未登录", "登录"+accountSourceName()+"账号"
 				if a.profile != nil {
@@ -292,8 +295,8 @@ func (a *app) settingsNavItems(ink paneInk) {
 				return
 			}
 			// One color in the whole list: the accent, on the one chosen.
-			ui.Box().Style(style.Width(24), style.Height(24)).Style(style.Radius(8)).Style(centered).Style(style.Shrink(0)).Style(style.Background(ink.hover), style.When(selected, style.Background(pal.accent))).Children(func() {
-				ui.Icon(category.icon).Style(style.Width(15), style.Height(15)).Style(style.TextColor(ink.muted), style.When(selected, style.TextColor(white)))
+			ui.Box().Style(style.Width(24), style.Height(24)).Style(style.Radius(8)).Style(centered).Style(style.Shrink(0)).Style(style.Background(ink.hover), style.When(selected, style.Background(pal.accent)), turns).Children(func() {
+				ui.Icon(category.icon).Style(style.Width(15), style.Height(15)).Style(style.TextColor(ink.muted), style.When(selected, style.TextColor(white)), turns)
 			})
 			ui.Text(category.label).Style(style.FontSize(14)).Style(style.When(selected, style.FontWeight(600)))
 		})
@@ -304,6 +307,27 @@ func (a *app) settingsNavItems(ink paneInk) {
 			a.support.page = false
 		})
 	}
+}
+
+// settingsPillMatch is the pill behind the category chosen, apart from the
+// sidebar's, which shows behind the settings.
+type settingsPillMatch struct{}
+
+// The heights of a category's row and of the account's card, whose corners
+// are rounder.
+const (
+	settingsRowHeight  = 36
+	settingsCardHeight = 58
+)
+
+// settingsNavPill is that pill. Its corners go by its height, to turn from
+// the card's to a row's on the way between them.
+func (a *app) settingsNavPill(ink paneInk) {
+	pill := ui.Box().PassThrough(true).Style(fills).Draw(func(p *ui.Painter, r ui.Rect) {
+		k := clamp01((r.H - settingsRowHeight) / (settingsCardHeight - settingsRowHeight))
+		p.Fill(r, ink.press, lerp(8, 14, k))
+	})
+	a.navSlides(pill, settingsPillMatch{})
 }
 
 // A settingsKit builds the rows of the settings: in groups, on cards, with
@@ -365,9 +389,8 @@ type rowOpens struct {
 	name    func() string // what it is called, as 管理台历内容
 	open    func() bool
 	toggle  func()
-	hovered func() bool       // whether the pointer is over it
-	lit     *ui.AnimatedColor // its light under the pointer
-	row     ui.Element        // the row itself, for what it opens to grow out of
+	hovered func() bool // whether the pointer is over it
+	row     ui.Element  // the row itself, for what it opens to grow out of
 }
 
 func (k *settingsKit) match(texts ...string) bool {
@@ -431,16 +454,21 @@ func (a *app) cardColors() (fill, edge style.Color) {
 	return white.Alpha(0.6), style.RGBA(0, 0, 0, 0.07)
 }
 
+func (k *settingsKit) cardRadius() float32 {
+	if k.plain {
+		return max(14, k.radius)
+	}
+	return mainRadius
+}
+
 func (k *settingsKit) card(rows func()) {
 	n := k.rows
 	k.rows = 0
 	fill := now(func() style.Color { v, _ := k.a.cardColors(); return v })
 	edge := now(func() style.Color { _, v := k.a.cardColors(); return v })
-	card := ui.Column().Style(style.Background(fill))
-	if k.plain {
-		card.Style(style.Radius(max(14, k.radius)))
-	} else {
-		card.Style(style.Radius(20)).Style(style.BorderWidth(0.5), style.BorderColor(edge))
+	card := ui.Column().Style(style.Background(fill), style.Radius(k.cardRadius()))
+	if !k.plain {
+		card.Style(style.BorderWidth(0.5), style.BorderColor(edge))
 	}
 	card.Children(rows)
 	k.rows = n
@@ -490,11 +518,7 @@ func (k *settingsKit) rowOf(r settingRow, control func()) {
 		return
 	}
 	row := k.rowOpening(r.opens)
-	if r.opens != nil {
-		redrawn(row, func() { r.opens.lit.Get() })
-	}
-	row.Style(style.Padding(11, 20, 11, left)).Style(style.Gap(20)).Style(style.Align(style.Center)).Style(style.MinHeight(62)).Draw(func(p *ui.Painter, b ui.Rect) {
-		rowLit(p, b, r.opens)
+	row.Style(style.Padding(11, 20, 11, left)).Style(style.Gap(20)).Style(style.Align(style.Center)).Style(style.MinHeight(62)).DrawOver(func(p *ui.Painter, b ui.Rect) {
 		if !first {
 			p.Fill(ui.Rect{X: b.X + 20, Y: b.Y, W: b.W - 40, H: 1}, line, 0)
 		}
@@ -534,8 +558,7 @@ const subIndent = 18
 
 // plainRow is a row as the settings have them: its name, and its
 // control at the end of the line; under its name what it has to say
-// only if that is a caution or how things stand, or while searching,
-// where it may be what was found.
+// only if that is a caution. A search shows it the same.
 func (k *settingsKit) plainRow(r settingRow, first bool, control func()) {
 	ink := k.ink
 	line := ink.line.Alpha(0.75)
@@ -544,17 +567,12 @@ func (k *settingsKit) plainRow(r settingRow, first bool, control func()) {
 	if r.sub {
 		left += subIndent
 	}
-	// Under its name only a caution, or anything while searching, where it
-	// may be what was found. How things stand is its value, at its end
-	// (keep); what it is, said as the pointer rests on its name.
-	said := r.desc != "" && (r.warn || k.searching)
+	// Under its name only a caution. How things stand is its value, at its
+	// end (keep); what it is, said as the pointer rests on its name.
+	said := r.desc != "" && r.warn
 	state := r.keep && r.desc != "" && !said
 	row := k.rowOpening(r.opens)
-	if r.opens != nil {
-		redrawn(row, func() { r.opens.lit.Get() })
-	}
-	row.Style(style.Padding(4, 12, 4, left)).Style(style.Gap(16)).Style(style.Align(style.Center)).Style(style.MinHeight(48)).Draw(func(p *ui.Painter, b ui.Rect) {
-		rowLit(p, b, r.opens)
+	row.Style(style.Padding(4, 12, 4, left)).Style(style.Gap(16)).Style(style.Align(style.Center)).Style(style.MinHeight(48)).DrawOver(func(p *ui.Painter, b ui.Rect) {
 		if !first {
 			p.Fill(ui.Rect{X: b.X + left, Y: b.Y, W: b.W - left, H: 1}, line, 0)
 		}
@@ -729,12 +747,8 @@ func (k *settingsKit) addRow(key, label string, run func()) {
 	k.rows++
 	line := ink.line.Alpha(0.75)
 	b := ui.ButtonBase().Style(style.Padding(4, 12, 4, 16)).Style(style.Gap(8)).Style(style.MinHeight(48)).Style(style.Align(style.Center)).Style(style.Justify(style.Start)).FocusRing(false).Label(label)
-	hot := hovering(b)
-	redrawn(b, func() { hot.Get() })
-	b.Draw(func(p *ui.Painter, r ui.Rect) {
-		if hot.Get() {
-			p.Fill(ui.Rect{X: r.X + 4, Y: r.Y + 2, W: r.W - 8, H: r.H - 4}, ink.hover, 8)
-		}
+	k.lightRow(b)
+	b.DrawOver(func(p *ui.Painter, r ui.Rect) {
 		if !first {
 			p.Fill(ui.Rect{X: r.X + 16, Y: r.Y, W: r.W - 16, H: 1}, line, 0)
 		}
@@ -1082,11 +1096,14 @@ func (a *app) themeRows(k *settingsKit) {
 	// The app's icon as it runs: a preview of each, the one chosen
 	// ringed. The listener's own asks for a picture, and for another
 	// once it is the one chosen.
-	where := "任务栏"
-	if runtime.GOOS == "darwin" {
-		where = "程序坞"
+	where := "任务栏和托盘里的图标，跟着浅色、深色换配色"
+	switch {
+	case runtime.GOOS == "darwin":
+		where = "Cloudy 开着时程序坞里的图标，跟着浅色、深色换配色"
+	case canSetShortcutIcon:
+		where = "任务栏、托盘和快捷方式的图标，跟着浅色、深色换配色"
 	}
-	k.row("应用图标", "Cloudy 开着时"+where+"里的图标，跟着浅色、深色换配色；桌面和开始菜单里的快捷方式不变", func() {
+	k.row("应用图标", where, func() {
 		by(func() string { return fmt.Sprint(a.pal.dark, s.IconLook == "custom", a.customIconAt) }, func(string) {
 			dark := a.pal.dark
 			ui.Row().Style(style.Gap(4)).Style(style.Align(style.Center)).Children(func() {
@@ -1188,58 +1205,43 @@ func cacheAmount(n int64) string {
 	return fmt.Sprintf("%d MB", max(n, 0)>>20)
 }
 
-// settingSlider is a slider of a setting, from 0 to 1, with how far it is
-// said beside it. It keeps the settings as the pointer lets go, rather than
-// at each step of a drag.
-func (a *app) settingSlider(label string, v *float64, on bool, ink paneInk) {
+// settingSlider is a slider of a setting, from 0 to 1 and def by default,
+// with how far it is said beside it, brighter where it is not def. It keeps
+// the settings as the pointer lets go, rather than at each step of a drag.
+func (a *app) settingSlider(label string, v *float64, def float64, on bool, ink paneInk) {
 	opacity := float32(1)
 	if !on {
 		opacity = 0.4
 	}
 	ui.Row().Style(style.Gap(10)).Style(style.Align(style.Center)).Style(style.Opacity(opacity)).Children(func() {
-		value := ui.NewSignal(*v)
-		follow(func() float64 { return *v }, func(x, _ float64) { value.Set(x) })
-		slider := ui.SliderBase(value, 0, 1).Step(.01).FocusRing(false).Label(label).Disabled(!on).Style(style.Width(200), style.Height(22))
-		held, hot := pressing(slider), hovering(slider)
-		dirty := false
+		dirty, held := false, false
 		save := func() {
 			if dirty {
 				dirty = false
 				a.settings.save()
 			}
 		}
-		slider.OnChange(func() {
-			*v = value.Peek()
+		ui.OnCleanup(save)
+		a.tickSlider(tickSlider{label: label, v: v, def: def, size: 1, off: !on, changed: func() {
 			dirty = true
-			if !held.Peek() {
+			if !held {
 				save()
 			}
 			a.redraw()
-		})
-		ui.Watch(held.Get, func(down, _ bool) {
+		}, held: func(down bool) {
+			held = down
 			if !down {
 				save()
 			}
-		})
-		ui.OnCleanup(save)
-		width := eased(func() float32 {
-			if held.Get() || hot.Get() {
-				return 5
-			}
-			return 4
-		}, ui.Snappy)
-		redrawn(slider, func() { width.Get(); value.Get() })
-		slider.Draw(func(p *ui.Painter, r ui.Rect) {
-			thick, at, accent := width.Get(), float32(value.Get()), a.pal.accent
-			y := r.Y + (r.H-thick)/2
-			p.Fill(ui.Rect{X: r.X, Y: y, W: r.W, H: thick}, ink.press, thick/2)
-			p.Fill(ui.Rect{X: r.X, Y: y, W: max(thick, r.W*at), H: thick}, accent, thick/2)
-			const knob = 18
-			k := ui.Rect{X: r.X + (r.W-knob)*at, Y: r.Y + (r.H-knob)/2, W: knob, H: knob}
-			p.Shadow(k, knob/2, 0, 1, 4, 0, style.RGBA(0, 0, 0, 0.3))
-			p.Fill(k, white, knob/2)
-		})
-		ui.Text(func() string { return fmt.Sprintf("%d%%", int(value.Get()*100+.5)) }).Style(style.FontSize(12)).Style(style.FontFeatures("tnum")).Style(style.TextColor(ink.muted)).Style(style.Width(36)).Style(style.TextAlign(style.End))
+		}}).Style(style.Width(206))
+		percent := func(v float64) int { return int(math.Round(v * 100)) }
+		ui.Text(now(func() string { return fmt.Sprintf("%d%%", percent(*v)) })).Style(style.FontSize(12), style.FontFeatures("tnum"), style.Width(36), style.Shrink(0), style.TextAlign(style.End),
+			style.TextColor(now(func() style.Color {
+				if percent(*v) != percent(def) {
+					return ink.text
+				}
+				return ink.muted
+			})))
 	})
 }
 

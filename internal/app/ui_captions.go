@@ -57,13 +57,14 @@ func (a *app) captionsPane(v *npView) {
 				},
 				seek: func(to time.Duration) { pl.Seek(to) },
 				style: func(ui.Rect) linesStyle {
-					return linesStyle{size: 24, weight: 700, lineHeight: 1.4, right: 8, foot: v.h() * 0.5}
+					return linesStyle{size: 24, weight: 700, lineHeight: 1.4, right: barLane, foot: v.h() * 0.5}
 				},
 				foot: func() {
 					when(func() bool { return cs.work != nil }, func() {
 						ui.Text("正在识别…").Style(s.FontSize(14), s.FontWeight(600), s.TextColor(white.Alpha(0.35)), s.Padding(16, 12))
 					})
 				},
+				calm: v.calm,
 			})
 		case !k.mine:
 			a.captionsNote("正在识别…", "", nil)

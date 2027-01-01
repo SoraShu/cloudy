@@ -170,7 +170,7 @@ func (a *app) albumTile(ref music.Ref, name, image, artists string, released int
 		}
 		art.Children(func() { a.coverFill(func() string { return image }, 400, 14) })
 		a.landBack(art, image)
-		ui.Text(name).Style(s.FontSize(13), s.FontWeight(500), s.MaxLines(2), s.LineHeight(1.35))
+		ui.Text(name).Style(cardName)
 		var meta []string
 		if a.route.page != pageArtist {
 			meta = append(meta, artists)
@@ -202,7 +202,6 @@ const (
 // albumDownloadState says how far the album's songs are downloaded, by the
 // index the player keeps (no disk read each frame).
 func (a *app) albumDownloadState(tracks []music.Track) int {
-	files, _ := a.dl.files.Load().(map[music.Ref]string)
 	may, have, pending := 0, 0, 0
 	for i := range tracks {
 		tr := &tracks[i]
@@ -211,7 +210,7 @@ func (a *app) albumDownloadState(tracks []music.Track) int {
 		}
 		may++
 		switch {
-		case files[tr.Ref()] != "":
+		case a.downloadedFile(tr.Ref()) != "":
 			have++
 		case a.downloadPending(tr.Ref()):
 			pending++

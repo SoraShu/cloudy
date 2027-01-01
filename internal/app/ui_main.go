@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/shader"
 
 	"github.com/nya-owo/cloudy/internal/music"
 )
@@ -101,9 +103,11 @@ func (a *app) view() {
 		}
 		return ui.MotionSystem
 	}), func(m, _ ui.MotionSetting) { c.SetMotion(m) })
-	// Poll quietly while the real window is open. Testers do not start
-	// background account requests just by drawing a frame.
-	poll := ticking(just(30*time.Second), func() bool { return a.win != nil && a.profile != nil })
+	// Poll quietly while the real window shows: hidden, it asks as it comes
+	// back (OnFocus). Testers do not start background account requests just
+	// by drawing a frame.
+	hidden := c.WindowHidden()
+	poll := ticking(just(30*time.Second), func() bool { return a.win != nil && a.profile != nil && !hidden.Get() })
 	follow(func() [2]any {
 		return [2]any{poll(), a.profile}
 	}, func(_, _ [2]any) {
@@ -162,11 +166,16 @@ func (a *app) view() {
 		})
 		a.coverFlightView()
 		a.nowPlayingLayer()
+		when(func() bool { return a.settings.PerfPane }, a.perfLayer)
 		a.splash()
-		follow(func() bool { return a.pal.dark }, func(dark, _ bool) { a.syncAppIcon(dark) })
+		follow(a.iconChoice, func(c, _ iconChoice) { a.syncAppIcon(c) })
 	})
 	a.dialogs()
 	a.menuOverlay()
+	c.SetAppMenus(a.textMenu)
+	c.OnKeyFirst(func(k ui.KeyEvent) bool {
+		return a.menu.open && textMenuKey(k, a.menu.text, a.menu.first, a.shutMenu)
+	})
 	a.paneToasts()
 	c.OnHandled(func() {
 		a.live.changed()
@@ -199,12 +208,14 @@ func (a *app) dialogs() {
 	a.supportCodeDialog()
 	a.supportWallDialog()
 	a.shortcutRecording()
+	follow(ui.Current().FocusTakesText, func(on, _ bool) { a.typingKeys(on) })
 	a.fontPickerDialog()
 	a.effectsDialog()
 	a.lyricDownloadDialog()
 	a.togetherDialog()
 	a.downloadQueueDialog()
 	a.uploadQueueDialog()
+	a.askDialog()
 }
 
 // settle does what the app left to do outside its views, once the window
@@ -212,6 +223,7 @@ func (a *app) dialogs() {
 // windows and the taskbar show.
 func (a *app) settle() {
 	a.syncThumbs()
+	a.watchPerf()
 	if a.toast != "" && a.wc != nil {
 		if a.toastAs != "" {
 			// What it says replaces what the last of its kind said, in
@@ -483,6 +495,8 @@ func (a *app) escape() func() {
 		return func() { a.setNpFull(false) }
 	case a.nowPlaying:
 		return func() { a.nowPlaying = false }
+	case a.naming.inSide:
+		return a.leaveNaming
 	case a.batch.order && !a.songDrag.moving():
 		return a.cancelBatch
 	case a.pageCommentsOut() && !a.batch.on:
@@ -562,6 +576,9 @@ func (a *app) load(r route) {
 	case pageUser:
 		if a.ownPage(r.ref) {
 			a.refreshLibrary(time.Now())
+			if a.myAlbumsErr != "" {
+				a.loadMyAlbums()
+			}
 		}
 		a.loadUser(r.ref)
 	case pagePodcast:
@@ -646,7 +663,7 @@ func (a *app) sidebar() {
 		}
 		return s.Pad(top, 14, 14, 14)
 	})).DragWindow().Children(func() {
-		a.searchField()
+		a.sideTop()
 
 		// The scroll reaches into the sidebar's margin at the right, as far
 		// as its bar is wide, the rows where they were: the bar, wider under
@@ -787,15 +804,47 @@ func edgeShown(el ui.Element, under func() bool) ui.Element {
 // TopVeil, over a page with a cover behind the strip (PR #40, mengzi0771).
 const topVeilIdle = 0.5
 
+// topVeilBlurRadius is the Gaussian radius, in DIPs, of the single-pass
+// progressive backdrop blur along the top strip when TopVeil uses blur mode.
+const (
+	topVeilBlurRadius = 12
+	topVeilBlurExtra  = 54
+)
+
+// topVeilBlurShader fades a single Gaussian-blurred backdrop pass from top to
+// bottom with cubic smoothstep. Unlike multi-pass glass.Blur, a single pass
+// avoids stacking semi-transparent vibrant window backdrops into a hard color
+// cliff near the bottom edge.
+var topVeilBlurShader = sync.OnceValue(func() *shader.Shader {
+	return shader.MustCompile(topVeilBlurSource)
+})
+
+const topVeilBlurSource = `package main
+
+func Fragment(dst vec4, pos vec2) vec4 {
+	t := clamp(pos.y/max(rectSize().y, 1.0), 0.0, 1.0)
+	// Gentle cubic smoothstep from 1 at the top edge to 0 at the bottom edge
+	// with zero slope at both ends and a low peak gradient across the strip.
+	w := 1.0 - t*t*(3.0-2.0*t)
+	return backdropSample(pos) * w
+}
+`
+
 // topShade is how much of the scroll edge over the page shows: all of it once
-// content is under the bar; at rest, with TopVeil, a veil of it over a page
-// whose cover's colors are behind the strip, where the window's own buttons
-// would read against them otherwise (#35); none over a page of the plain
-// color.
+// content is under the bar; at rest, with TopVeil in tint mode, a veil of it
+// over a page whose cover's colors are behind the strip, where the window's
+// own buttons would read against them otherwise (#35); in blur mode, only
+// while content scrolls under the bar or an unblurred custom image sits behind
+// it, so a pre-blurred cover backdrop stays seamless with the sidebar at rest.
 func (a *app) topShade() float32 {
 	switch {
 	case a.underTop():
 		return 1
+	case a.settings.topVeilBlurs():
+		if a.pageImageOn() && !a.settings.PageImageBlur {
+			return 1
+		}
+		return 0
 	case a.settings.TopVeil && a.pageArt() != "":
 		return topVeilIdle
 	}
@@ -813,6 +862,8 @@ func (a *app) pageTop() {
 	along := s.Of(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0))
 	by(func() int {
 		switch {
+		case a.settings.topVeilBlurs():
+			return 3
 		case a.settings.mainGlass() && !a.settings.TopVeil:
 			// The fade lays the page's plain color over what scrolls under the
 			// top, which over the cover's colors shows as a pale band: none,
@@ -823,13 +874,20 @@ func (a *app) pageTop() {
 		}
 		return 2
 	}, func(kind int) {
-		if kind > 0 {
+		switch kind {
+		case 1, 2:
 			hard, h := kind == 2, top
 			if !hard {
 				h += 24
 			}
 			ui.Box().PassThrough(true).Style(along, s.Height(h), ui.LiveOpacity(eased(a.topShade, edgeAnim))).
 				MaterialFunc(now(func() ui.Material { return glass.ScrollEdge{Hard: hard, Background: a.pal.bg} }))
+		case 3:
+			h := top + topVeilBlurExtra
+			ui.Box().PassThrough(true).Style(along, s.Height(h), ui.LiveOpacity(eased(a.topShade, edgeAnim))).
+				Draw(func(p *ui.Painter, r ui.Rect) {
+					topVeilBlurShader().Draw(p, r, shader.Options{BackdropBlur: topVeilBlurRadius})
+				})
 		}
 		ui.Box().Style(along, s.Height(top)).DragWindow()
 	})
@@ -940,7 +998,7 @@ func (a *app) centered(err func() string, retry func()) {
 		markView(96, pal.muted.Alpha(.5))
 		ui.Text(now(err)).Style(s.TextColor(pal.muted), s.FontSize(13))
 		if retry != nil {
-			ui.Button("重试").OnClick(retry)
+			a.retryButton("重试", retry)
 		}
 	})
 }
@@ -948,13 +1006,16 @@ func (a *app) centered(err func() string, retry func()) {
 // Loading what the pages show.
 
 func (a *app) loadHome() {
-	a.homeLoading, a.homeErr = true, ""
-	a.style.loaded = false
 	a.loadStyle()
-	a.radar.lists = nil
 	a.loadRadars()
 	a.syncListening(false)
 	a.filteredPlaylists = [len(playlistFilters)]*playlistBrowseData{}
+	a.askHome()
+}
+
+// askHome asks for the playlists, the charts and the day's songs.
+func (a *app) askHome() {
+	a.homeLoading, a.homeErr = true, ""
 	signedIn := a.profile != nil
 	at := time.Now()
 	a.homeGen++
@@ -966,11 +1027,13 @@ func (a *app) loadHome() {
 }
 
 // homeReply is what the home page shows, as the account's source answered,
-// and err if none of it came.
+// and err if none of it came. Of what came alone, the errs say which did not.
 type homeReply struct {
 	featured, charts, rec []music.Playlist
 	daily                 []music.Track
 	err                   error
+
+	featuredErr, chartsErr, recErr, dailyErr error
 }
 
 // fetchHome asks the account's source for the home page; tests replace it.
@@ -998,17 +1061,16 @@ var fetchHome = func(signedIn bool) homeReply {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	var err1, err2 error
-	r.featured, err1 = d.Featured(ctx, 30)
-	r.charts, err2 = d.Charts(ctx)
+	r.featured, r.featuredErr = d.Featured(ctx, 30)
+	r.charts, r.chartsErr = d.Charts(ctx)
 	// Daily songs come signed out too, as in 1.x.
-	r.daily, _ = d.Daily(ctx)
+	r.daily, r.dailyErr = d.Daily(ctx)
 	music.FromSource(accountSource(), r.daily)
 	if signedIn {
-		r.rec, _ = d.Recommended(ctx)
+		r.rec, r.recErr = d.Recommended(ctx)
 	}
-	if err1 != nil && err2 != nil {
-		r.err = err1
+	if r.featuredErr != nil && r.chartsErr != nil {
+		r.err = r.featuredErr
 	}
 	return r
 }
@@ -1023,6 +1085,7 @@ func (a *app) homeAnswered(gen int, at time.Time, r homeReply) {
 	if r.err != nil {
 		// Loading the new day's again, what shows stays, to try
 		// once more.
+		a.homeLater()
 		if len(a.featured) == 0 && len(a.charts) == 0 {
 			a.homeErr = "无法连接" + accountSourceName() + "，请检查网络"
 			if errors.Is(r.err, music.ErrNoSource) {
@@ -1034,15 +1097,68 @@ func (a *app) homeAnswered(gen int, at time.Time, r homeReply) {
 		}
 		return
 	}
-	a.featured, a.charts, a.daily, a.recPlaylists = r.featured, r.charts, r.daily, r.rec
+	// What did not come stays as it was, and is asked for again: the day's
+	// songs, failing once, were gone from the page for the rest of the day.
+	a.homeShort = false
+	came := func(err error) bool {
+		if err == nil {
+			return true
+		}
+		if !errors.Is(err, music.ErrUnsupported) && !errors.Is(err, music.ErrSignIn) {
+			a.homeShort = true
+			return false
+		}
+		return true
+	}
+	if came(r.featuredErr) {
+		a.featured = r.featured
+	}
+	if came(r.chartsErr) {
+		a.charts = r.charts
+	}
+	if came(r.dailyErr) {
+		a.daily = r.daily
+	}
+	if came(r.recErr) {
+		a.recPlaylists = r.rec
+	}
 	a.homeAt = at
+	if a.homeShort {
+		a.homeLater()
+	} else {
+		a.homeTries, a.homeNext = 0, time.Time{}
+	}
+}
+
+// homeLater puts off asking again for what did not come of the home page,
+// longer each time, to half an hour.
+func (a *app) homeLater() {
+	if now := time.Now(); !now.Before(a.homeNext) {
+		a.homeNext = now.Add(min(30*time.Second<<a.homeTries, 30*time.Minute))
+		a.homeTries = min(a.homeTries+1, 6)
+	}
 }
 
 // freshenHome loads the home page again once NetEase has picked the day's
-// songs anew since it last did: the app may stay open overnight.
+// songs anew since it last did: the app may stay open overnight. What did
+// not come of it is asked for again.
 func (a *app) freshenHome() {
-	if !a.homeLoading && !a.homeAt.IsZero() && dailyRenewed(a.homeAt, time.Now()) {
+	now := time.Now()
+	if a.homeLoading || a.homeAt.IsZero() || now.Before(a.homeNext) {
+		return
+	}
+	if dailyRenewed(a.homeAt, now) {
 		a.loadHome()
+		return
+	}
+	if a.homeShort {
+		a.askHome()
+	}
+	if a.style.missed {
+		a.loadStyle()
+	}
+	if a.radar.missed {
+		a.loadRadars()
 	}
 }
 
@@ -1078,7 +1194,7 @@ func (a *app) askPlaylist(ref music.Ref) {
 	if ref.IsZero() {
 		return
 	}
-	if a.isLikedPlaylist(ref) && (len(a.likeEdits) != 0 || a.likeBatches != 0) && !a.wantsPlaylist(ref) {
+	if a.isLikedPlaylist(ref) && (len(a.likeEdits) != 0 || len(a.likeBatches) != 0) && !a.wantsPlaylist(ref) {
 		return
 	}
 	if a.playlists[ref] != nil && time.Since(a.playlistAt[ref]) < personalRefreshGap {

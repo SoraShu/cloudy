@@ -118,8 +118,9 @@ type sceneThumb struct {
 	canvas *ui.Canvas
 	tint   style.Color
 	done   bool
-	waited bool      // its scene was not ready as the card first showed
-	at     time.Time // when it was first painted
+	cover  *ui.Bitmap // the one run together in it, if any
+	waited bool       // its scene was not ready as the card first showed
+	at     time.Time  // when it was first painted
 }
 
 // thumbFade is how long a picture that was waited for takes to fade in.
@@ -151,8 +152,10 @@ func (a *app) sceneThumbnail(id string, still bool) {
 		sv.thumbs[key] = th
 	}
 	tintOf := func() style.Color { return a.settings.tintOf(id, a.thumbTint()) }
+	// The still one's shows it as it is painted, once it can be.
+	melts := func() bool { return still && a.settings.CoverBack != "" }
 	box := ui.Box().Key(key).Style(style.Height(thumbHeight), style.Radius(8), style.Background(white.Alpha(0.06)))
-	redrawn(box, func() { tintOf() })
+	redrawn(box, func() { tintOf(); melts() })
 	box.Draw(func(p *ui.Painter, r ui.Rect) {
 		if !still && p.Accelerated() && !a.sceneReady(id) {
 			th.waited = true // an empty card until then
@@ -164,6 +167,14 @@ func (a *app) sceneThumbnail(id string, still bool) {
 			// Its grain keeps its size in pixels, coarse on so small a
 			// picture: painted larger, it shows as fine as on Now Playing.
 			w, h = 3*w, 3*h
+		}
+		if !still && !p.Accelerated() {
+			w, h = 44, 24
+		}
+		if th.canvas != nil {
+			if cw, ch := th.canvas.Size(); cw != w || ch != h {
+				th.canvas, th.done = nil, false // the GPU went away, or came back
+			}
 		}
 		if th.canvas == nil {
 			th.canvas = ui.NewCanvas(w, h)
@@ -186,7 +197,14 @@ func (a *app) sceneThumbnail(id string, still bool) {
 			part.X, part.Y = (float32(w)-part.W)/2, (float32(h)-part.H)/2
 			p.Clip(r, 8, func() { p.ImageRegion(th.canvas.Bitmap(), part, r, ui.ImageOptions{Tint: white.Alpha(in)}) })
 		}()
-		if th.done && th.tint == tint {
+		melt := melts() && (!p.Accelerated() || a.sceneReady(coverScene))
+		var cover coverPicture
+		if melt {
+			cover = a.pictureShown(tint)
+		} else if still {
+			cover = coverPictureOf(a.npArt)
+		}
+		if th.done && th.tint == tint && th.cover == cover.pic {
 			return
 		}
 		// One a frame, for the page to open, or take another song's color,
@@ -201,15 +219,19 @@ func (a *app) sceneThumbnail(id string, still bool) {
 		}
 		th.canvas.Draw(p, func(cp *ui.Painter) {
 			b := ui.Rect{W: float32(w), H: float32(h)}
+			if melt {
+				drawCover(cp, b, cover, tint, coverStill)
+				return
+			}
 			if still {
-				drawBackdrop(cp, b, nil, tint)
+				drawBackdrop(cp, b, a.npArt, tint)
 				return
 			}
 			// A moment of it with the music loud enough to show.
 			drawScene(cp, b, id, tint, 6.4, 0.4)
 			drawSceneOver(cp, b, id, tint, 6.4, 0.4, 1, nil, nil)
 		})
-		th.done, th.tint = true, tint
+		th.done, th.tint, th.cover = true, tint, cover.pic
 	})
 }
 
@@ -252,7 +274,7 @@ func (a *app) settingsNowPlayingPage(k *settingsKit) {
 		k.toggle(key, label, on, false, a.leavePowerSaver)
 	}
 	slider := func(label string, v *float64, on func() bool) {
-		k.sub(label, "", on, func() { a.settingSlider(label, v, true, k.ink) })
+		k.sub(label, "", on, func() { a.settingSlider(label, v, 0.5, true, k.ink) })
 	}
 	k.lead("", func() {
 		if !k.probe && !k.searching {
@@ -261,14 +283,14 @@ func (a *app) settingsNowPlayingPage(k *settingsKit) {
 				ui.Box().Style(style.Height(previewHeight)).Draw(func(p *ui.Painter, r ui.Rect) { a.placePreview(r) })
 			}, func() { a.nowPlayingPreview(false) })
 		}
-		k.block("背景 动态背景 静态 烟雾 光斑 极光 星空 深海 波纹 月夜 丝绸 隐现 像素 封面色", func() {
+		k.block("背景 动态背景 静态 封面化开 封面流动 烟雾 光斑 极光 星空 深海 波纹 月夜 丝绸 隐现 像素 封面色", func() {
 			bar := ui.Column()
 			redrawn(bar, func() { _, _ = s.Fog, s.FogStyle })
 			bar.Draw(func(p *ui.Painter, r ui.Rect) {
 				if !k.searching { // found, it stands without the picture
 					scene := backdropSceneOf(s.FogStyle)
 					at := barLast
-					if _, own := sceneTints[scene.id]; s.Fog && (own || scene.latent) {
+					if _, own := sceneTints[scene.id]; !s.Fog || own || scene.latent {
 						at = barMiddle
 					}
 					a.barFill(p, r, k.ink, at)
@@ -287,6 +309,16 @@ func (a *app) settingsNowPlayingPage(k *settingsKit) {
 			// The scene chosen alone: each keeps its own answer.
 			scene := backdropSceneOf(s.FogStyle)
 			_, own := sceneTints[scene.id]
+			k.sub("背景样式", "主色用封面里占得最多的一两种颜色；封面化开把整张封面揉成柔和的底图；封面流动让它跟着音乐慢慢流动，会多用一点显卡", !s.Fog, func() {
+				styles := []string{"", coverMelt, coverFlow}
+				k.pickIndex("cover-back", "背景样式", func() int { return max(slices.Index(styles, s.CoverBack), 0) }, func(i int) {
+					s.CoverBack = styles[i]
+					if i == 2 {
+						a.leavePowerSaver()
+					}
+					a.changed()
+				}, "主色", "封面化开", "封面流动")
+			})
 			k.sub("颜色跟随封面", "关闭时"+scene.label+"用自己的颜色；打开后用当前歌曲封面的颜色。每种背景各记各的", s.Fog && own, func() {
 				on := s.SceneCover[scene.id]
 				k.toggle("scene-cover-"+scene.id, scene.label+"颜色跟随封面", &on, false, func() {
@@ -377,12 +409,25 @@ func (a *app) chooseMaterial(picked int) {
 	a.changed()
 }
 
+var (
+	topVeilLabels = []string{"关闭", "底色", "模糊"}
+	topVeilTips   = []string{
+		"不铺顶部遮罩，封面与背景色直达顶部",
+		"在顶部铺一层淡淡的页面底色，让右上角的按钮看得更清楚",
+		"在顶部使用渐进模糊，在封面色和液态玻璃下自然融入背景",
+	}
+)
+
 // backgroundGroup is what lies behind the window's pages.
 func (a *app) backgroundGroup(k *settingsKit) {
 	k.group("背景", func() {
 		a.pageImageRows(k)
-		k.row("封面上的顶部遮罩", "在有封面的页面顶部铺一层淡淡的底色，让右上角的最小化、关闭按钮看得更清楚", func() {
-			k.toggle("top-veil", "封面上的顶部遮罩", &a.settings.TopVeil, false, nil)
+		k.row("封面上的顶部遮罩", "在有封面的页面顶部或内容滚到顶栏下时遮罩顶部，让右上角的最小化、关闭按钮看得更清楚", func() {
+			k.pickWithTips("top-veil", func() int { return a.settings.topVeilMode() }, topVeilTips, func(i int) {
+				a.settings.TopVeil = i != topVeilOff
+				a.settings.TopVeilBlur = i == topVeilBlur
+				a.changed()
+			}, topVeilLabels...)
 		})
 	})
 }
@@ -521,10 +566,23 @@ func (a *app) materialParts(k *settingsKit) {
 			}
 			return is
 		}
-		k.block("玻璃预览 玻璃透明度 折射强度", func() {
+		k.sub("液态玻璃款式", "播放栏、菜单和对话框的液态玻璃一起换；「透明」最通透，「面板」最不透明", refractive, func() {
+			labels := make([]string, len(glassLooks))
+			for i, l := range glassLooks {
+				labels[i] = l.label
+			}
+			k.choose("glass-look", "液态玻璃款式", func() string { return labels[glassLookAt(s.GlassLook)] }, labels, func(i int) {
+				s.GlassLook = glassLooks[i].id
+				a.changed()
+			})
+		})
+		look := func() glassLook { return glassLooks[glassLookAt(s.GlassLook)] }
+		own := func() bool { return refractive() && !look().original }
+		original := func() bool { return refractive() && look().original }
+		k.block("玻璃预览 玻璃透明度 折射强度 玻璃款式", func() {
 			when(refractive, a.glassPreview)
 		})
-		k.sub("玻璃透明度", "浅色和深色模式各自记住", refractive, func() {
+		k.sub("玻璃透明度", "浅色和深色模式各自记住", own, func() {
 			by(func() bool { return a.pal.dark }, func(dark bool) {
 				clear := &s.GlassClear
 				if dark {
@@ -534,11 +592,35 @@ func (a *app) materialParts(k *settingsKit) {
 					}
 					clear = s.GlassClearDark
 				}
-				a.settingSlider("玻璃透明度", clear, true, k.ink)
+				a.settingSlider("玻璃透明度", clear, 0.6, true, k.ink)
 			})
 		})
-		k.sub("折射强度", "", refractive, func() {
-			a.settingSlider("折射强度", &s.GlassBend, true, k.ink)
+		k.sub("折射强度", "", own, func() {
+			a.settingSlider("折射强度", &s.GlassBend, 0.3, true, k.ink)
+		})
+		// Each look keeps its own.
+		for _, v := range []struct {
+			label, desc string
+			of          func(*glassTune) *float64
+		}{
+			{"玻璃模糊", "底下的画面化开多少，越小看得越清楚", func(t *glassTune) *float64 { return &t.Blur }},
+			{"玻璃折射", "边缘把底下的画面弯折多少", func(t *glassTune) *float64 { return &t.Bend }},
+			{"玻璃底色", "玻璃自己的颜色有多浓，越大文字越清楚", func(t *glassTune) *float64 { return &t.Tint }},
+			{"玻璃鲜艳度", "透上来的颜色有多鲜艳", func(t *glassTune) *float64 { return &t.Color }},
+			{"玻璃高光", "上下边缘的反光有多亮", func(t *glassTune) *float64 { return &t.Shine }},
+			{"播放栏两侧底色", "歌名和右边按钮底下多压的一层底色，越大越清楚", func(t *glassTune) *float64 { return &t.Ends }},
+		} {
+			k.sub(v.label, v.desc+"。每款各自记住，滑块在中间（50%）是默认值", original, func() {
+				by(func() string { return look().id }, func(id string) {
+					a.settingSlider(v.label, v.of(s.glassTuneOf(id)), 0.5, true, k.ink)
+				})
+			})
+		}
+		k.sub("恢复默认玻璃", "现在这款玻璃的参数都回到默认值", original, func() {
+			k.button("glass-reset", "恢复", nil, func() bool { return s.glassStyle().tune == defaultGlassTune() }, false).OnClick(func() {
+				*s.glassTuneOf(look().id) = defaultGlassTune()
+				a.changed()
+			})
 		})
 	}
 	if k.probe || k.searching {
@@ -621,19 +703,37 @@ func (k *settingsKit) rowOpening(o *rowOpens) ui.Element {
 	row := ui.Row()
 	if o != nil {
 		row.Role(ui.RoleDisclosure).Label(now(o.name)).Expanded(now(o.open)).FocusRing(false).OnClick(o.toggle)
-		o.row, o.hovered = row, hovering(row).Get
-		down := pressing(row)
-		o.lit = inkTo(func() style.Color {
-			if down.Get() {
-				return k.ink.press
-			}
-			if o.hovered() {
-				return k.ink.hover
-			}
-			return style.Transparent
-		}, motionHover)
+		o.row, o.hovered = row, k.lightRow(row)
 	}
 	return row
+}
+
+// lightRow gives whole-row buttons the same hover and press. Inset the
+// corners as far as the edges, keeping their centres on the card's.
+func (k *settingsKit) lightRow(row ui.Element) func() bool {
+	over, down := hovering(row), pressing(row)
+	fade := motionHover
+	if k.a.motion == motionOff {
+		fade = ui.Animation{Duration: time.Nanosecond}
+	}
+	lit := inkTo(func() style.Color {
+		if down.Get() {
+			return k.ink.press
+		}
+		if over.Get() {
+			return k.ink.hover
+		}
+		return style.Transparent
+	}, fade)
+	const inset = 6
+	radius := k.cardRadius() - inset
+	redrawn(row, func() { lit.Get() })
+	row.Draw(func(p *ui.Painter, b ui.Rect) {
+		if color := lit.Peek(); color.A > 0 {
+			p.Fill(ui.Rect{X: b.X + inset, Y: b.Y + inset, W: b.W - 2*inset, H: b.H - 2*inset}, color, radius)
+		}
+	})
+	return over.Get
 }
 
 // managing names a row that opens the managing of what, by what a click
@@ -644,13 +744,6 @@ func managing(open func() bool, what string) func() string {
 			return "收起" + what
 		}
 		return "管理" + what
-	}
-}
-
-// rowLit paints the light of the row of o, inset from the card's edges.
-func rowLit(p *ui.Painter, b ui.Rect, o *rowOpens) {
-	if o != nil && o.lit.Get().A > 0 {
-		p.Fill(ui.Rect{X: b.X + 6, Y: b.Y + 3, W: b.W - 12, H: b.H - 6}, o.lit.Get(), 14)
 	}
 }
 
@@ -675,6 +768,8 @@ type previewBackdrop struct {
 	tint        style.Color
 	fog, moving bool
 	tune        latentTune // 隐现 as set out, which it shows as it changes
+	back        string     // how the still one is painted (settings.coverBack)
+	cover       coverPicture
 }
 
 // previewDrops are drops as music lets them fall, one after another,
@@ -704,7 +799,13 @@ func (a *app) nowPlayingPreview(pinned bool) {
 		if fog {
 			tint = s.tintOf(backdropSceneOf(s.FogStyle).id, tint)
 		}
-		return previewBackdrop{style: s.FogStyle, tint: tint, fog: fog, tune: s.latentTune()}
+		b := previewBackdrop{style: s.FogStyle, tint: tint, fog: fog, tune: s.latentTune(), back: a.coverBackReady()}
+		if b.back != "" {
+			b.cover = a.pictureShown(tint)
+		} else if !fog {
+			b.cover = coverPictureOf(a.npArt)
+		}
+		return b
 	}, func(previewBackdrop) {
 		still := ui.Untrack(ui.Current().Preferences).ReduceMotion
 		cover := a.thumbTint()
@@ -717,6 +818,12 @@ func (a *app) nowPlayingPreview(pinned bool) {
 		backdrop := previewBackdrop{style: id, tint: tint, fog: fog, moving: fog && !still}
 		if scene.latent {
 			backdrop.tune = s.latentTune()
+		}
+		if back := a.coverBackReady(); back != "" {
+			backdrop.back, backdrop.cover = back, a.pictureShown(tint)
+			backdrop.moving = back == coverFlow && !still && a.motion != motionOff
+		} else if !fog {
+			backdrop.cover = coverPictureOf(a.npArt)
 		}
 		height, radius := float32(previewHeight), float32(0)
 		if pinned {
@@ -731,6 +838,14 @@ func (a *app) nowPlayingPreview(pinned bool) {
 			w, h := int(r.W), int(r.H)
 			if w < 2 || h < 2 {
 				return
+			}
+			// Without a GPU, a small still picture of the scene, as Now
+			// Playing's own backdrop is.
+			backdrop, still := backdrop, still
+			if (fog || backdrop.back != "") && !p.Accelerated() {
+				div := cpuSceneDiv(r.W)
+				w, h = int(r.W/div)+1, int(r.H/div)+1
+				backdrop.moving, still = false, true
 			}
 			if pv.canvas == nil || pv.w != w || pv.h != h {
 				pv.canvas, pv.w, pv.h = ui.NewCanvas(w, h), w, h
@@ -748,8 +863,16 @@ func (a *app) nowPlayingPreview(pinned bool) {
 				pv.at, pv.shown = now, backdrop
 				pv.canvas.Draw(p, func(cp *ui.Painter) {
 					b := ui.Rect{W: float32(w), H: float32(h)}
+					if backdrop.back != "" {
+						t := float32(coverStill)
+						if backdrop.moving {
+							t += drift * 0.6
+						}
+						drawCover(cp, b, backdrop.cover, tint, t)
+						return
+					}
 					if !fog {
-						drawBackdrop(cp, b, nil, tint)
+						drawBackdrop(cp, b, a.npArt, tint)
 						return
 					}
 					if scene.latent {
@@ -901,7 +1024,7 @@ func (a *app) latentRows(k *settingsKit, t *latentTune, shown bool) {
 	const mid = "。滑块在中间（50%）是默认值"
 	// A layer not shown keeps its rows, dimmed.
 	slider := func(key, label, desc string, v *float64, lit bool) {
-		k.sub(label, desc+mid, shown, func() { a.settingSlider(label, v, lit, k.ink) })
+		k.sub(label, desc+mid, shown, func() { a.settingSlider(label, v, 0.5, lit, k.ink) })
 	}
 	k.sub("图层", "叠加是像素光带以柔光叠在流动的网格上；也可以只看其中一层", shown, func() {
 		k.pickIndex("latent-layers", "图层", func() int { return t.Layers }, func(i int) {

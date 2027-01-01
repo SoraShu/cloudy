@@ -30,7 +30,11 @@ type mineSidebar struct {
 	// sidebar while the pointer stays against an edge of it.
 	drop func()
 	edge *ui.FrameLoop
-	view ui.Element // the sidebar's scroll, which ui_main.go builds
+	// newest is the playlist made last, at newestAt, for the order of those
+	// played last (recentMine).
+	newest   music.Ref
+	newestAt int64
+	view     ui.Element // the sidebar's scroll, which ui_main.go builds
 }
 
 // orderedMine keeps the sidebar's local order independent of the main page.
@@ -71,6 +75,17 @@ func (a *app) orderedMine(lists []music.Playlist) []music.Playlist {
 	return out
 }
 
+// mineFixedRows are the rows of the playlists fixed at the top of lists, the
+// liked songs.
+func (a *app) mineFixedRows(lists []music.Playlist) {
+	fixed := ui.NewMemoFunc(now(func() []music.Playlist {
+		l := a.orderedMine(lists)
+		return l[:movableFrom(l)]
+	}), nil)
+	ui.For(fixed, func(pl music.Playlist) string { return pl.ID }, func(pl music.Playlist) { a.minePlaylistRow(&pl, fixed.Get) })
+}
+
+// minePlaylistRows are the rows of the others, and what is under them.
 func (a *app) minePlaylistRows(rows ui.Element, lists []music.Playlist) {
 	d := &a.mineSidebar
 	expanded := func() bool {
@@ -88,7 +103,8 @@ func (a *app) minePlaylistRows(rows ui.Element, lists []music.Playlist) {
 	}), nil)
 	// Gone, as the group closes, it drags no more.
 	ui.OnCleanup(func() { d.drag = "" })
-	ui.For(shown, func(pl music.Playlist) string { return pl.ID }, func(pl music.Playlist) {
+	movable := ui.NewMemoFunc(func() []music.Playlist { l := shown.Get(); return l[movableFrom(l):] }, nil)
+	ui.For(movable, func(pl music.Playlist) string { return pl.ID }, func(pl music.Playlist) {
 		a.minePlaylistRow(&pl, shown.Get)
 	})
 	if len(lists) > sidebarShown {
@@ -171,7 +187,7 @@ func (a *app) minePlaylistRow(pl *music.Playlist, list func() []music.Playlist) 
 	}
 	shift, lift := ui.NewAnimated(0, motionLand), ui.NewAnimated(0, motionFast)
 	last := ui.Untrack(at)
-	follow(placed, func(v, _ place) {
+	follow(placed, func(v, prev place) {
 		moved := v.at != last
 		if moved {
 			off := float32(0)
@@ -185,7 +201,8 @@ func (a *app) minePlaylistRow(pl *music.Playlist, list func() []music.Playlist) 
 			shift.Jump(v.off)
 		} else {
 			anim := ui.Animation{Duration: 280 * time.Millisecond, Ease: ui.CubicBezier(0.22, 0.8, 0.25, 1)}
-			if d.drag != "" || moved {
+			// A spring would carry the velocity of the last drag past the slot.
+			if !prev.held && (d.drag != "" || moved) {
 				anim = motionLand
 			}
 			shift.Animate(v.off, anim)
@@ -220,13 +237,19 @@ func (a *app) minePlaylistRow(pl *music.Playlist, list func() []music.Playlist) 
 	})
 	redrawn(row, func() { lift.Get(); held() })
 	row.Children(func() {
-		by(func() bool {
+		type as struct{ sortable, renaming bool }
+		by(func() as {
 			lists := list()
-			return a.profile != nil && len(lists)-movableFrom(lists) > 1 && !pl.Fixed && !a.settings.SidebarRecent
-		}, func(sortable bool) {
-			b := a.playlistButton(pl, true, sortable)
-			if sortable {
-				a.minePlaylistGrip(pl, b)
+			return as{a.profile != nil && len(lists)-movableFrom(lists) > 1 && !pl.Fixed && !a.settings.SidebarRecent,
+				a.naming.inSide && a.naming.rename == listRef(pl)}
+		}, func(is as) {
+			if is.renaming {
+				a.nameRow(just(false))
+				return
+			}
+			b := a.playlistButton(pl, true, is.sortable)
+			if is.sortable {
+				a.minePlaylistGrip(pl, b, func() { shift.Jump(placed().off) })
 			}
 		})
 	})
@@ -268,7 +291,7 @@ func (a *app) minePlaylistFooter(total int, expanded bool) {
 	})
 }
 
-func (a *app) minePlaylistGrip(pl *music.Playlist, button ui.Element) {
+func (a *app) minePlaylistGrip(pl *music.Playlist, button ui.Element, land func()) {
 	d := &a.mineSidebar
 	grip := ui.Box().Style(s.Position(s.Absolute), s.Right(2), s.Top(0), s.Bottom(0), s.Width(24), s.Cursor(s.CursorGrab)).Label("拖动排序 " + pl.Name)
 	over, near := hovering(grip), hovering(button)
@@ -293,7 +316,10 @@ func (a *app) minePlaylistGrip(pl *music.Playlist, button ui.Element) {
 		case ui.PointerRelease:
 			pressed = false
 			if d.drag == pl.ID && d.drop != nil {
-				d.pointer = e.Window
+				d.moved, d.pointer = e.Window.Y-pressY, e.Window
+				if land != nil {
+					land()
+				}
 				d.drop()
 			}
 		case ui.PointerCancel:
@@ -365,7 +391,13 @@ func (a *app) finishMinePlaylistDrag(rows ui.Element, list func() []music.Playli
 	})
 }
 
+// keepMinePlaylistOrder keeps the order of the sidebar's playlists with that
+// at from dragged to to. lists are those it shows, the first of them all:
+// the others keep their order.
 func (a *app) keepMinePlaylistOrder(lists []music.Playlist, from, to int) {
+	if all := a.orderedMine(a.mine); len(all) > len(lists) {
+		lists = all
+	}
 	order := make([]int64, len(lists))
 	for i, pl := range lists {
 		order[i] = neteaseNum(pl.ID)
@@ -381,6 +413,20 @@ func (a *app) keepMinePlaylistOrder(lists []music.Playlist, from, to int) {
 	}
 }
 
+// newestFirst puts the playlist ref, just made, where the sidebar asked for
+// its name: first of those that move, whichever order they are in.
+func (a *app) newestFirst(ref music.Ref) {
+	a.mineSidebar.newest, a.mineSidebar.newestAt = ref, time.Now().Unix()
+	order := a.settings.SidebarPlaylistOrder[a.uid()]
+	if len(order) == 0 {
+		return
+	}
+	id := neteaseNum(ref.ID)
+	order = slices.DeleteFunc(slices.Clone(order), func(n int64) bool { return n == id })
+	a.settings.SidebarPlaylistOrder[a.uid()] = slices.Insert(order, 0, id)
+	a.settings.save()
+}
+
 // recentMine is lists by when each was last played on this computer, the
 // latest first (#195): the one the queue plays now, then those left, as
 // where each was left says (resume.go); those never played after, in their
@@ -392,6 +438,9 @@ func (a *app) recentMine(lists []music.Playlist) []music.Playlist {
 		id := listRef(&pl)
 		if id == r.from && !r.from.IsZero() {
 			return math.MaxInt64
+		}
+		if id == a.mineSidebar.newest {
+			return max(r.spots[id].When, a.mineSidebar.newestAt)
 		}
 		return r.spots[id].When
 	}

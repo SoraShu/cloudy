@@ -227,6 +227,15 @@ func (a *app) deskPicture(k *settingsKit) {
 // shows, then how it starts.
 func (a *app) settingsSystemPage(k *settingsKit) {
 	s := &a.settings
+	perf := func() {
+		gpu := "、GPU"
+		if runtime.GOOS != "windows" {
+			gpu = ""
+		}
+		k.row("性能面板", "在标题栏显示内存、CPU"+gpu+" 和帧率（FPS），点一下展开。遇到卡顿、掉帧或占内存时打开，复制报告发给作者", func() {
+			k.toggle("perf-pane", "性能面板", &s.PerfPane, false, nil)
+		})
+	}
 	k.lead("", func() {
 		if !k.searching {
 			a.deskPicture(k)
@@ -276,8 +285,14 @@ func (a *app) settingsSystemPage(k *settingsKit) {
 				a.say("reset-spots", "桌面歌词和迷你窗口已回到默认位置")
 			})
 		})
+		if runtime.GOOS != "windows" {
+			perf() // no 显示 of its own there
+		}
 	})
 	k.group("启动", func() {
+		k.row("启动时继续播放", "打开 Cloudy 后从上次的位置继续播放队列", func() {
+			k.toggle("play-on-start", "启动时继续播放", &s.PlayOnStart, false, nil)
+		})
 
 		k.row("开机时启动", onSystem("登录", "后自动打开 Cloudy"), func() {
 
@@ -298,6 +313,7 @@ func (a *app) settingsSystemPage(k *settingsKit) {
 			k.sub("重启 Cloudy 后生效", "", pending, func() {
 				k.button("compat-restart", "立即重启", nil, now(func() bool { return !pending() }), false).OnClick(func() { relaunchApp() })
 			})
+			perf()
 		})
 	}
 	// Only on macOS, the one with a notch player (#375): its greeting turns

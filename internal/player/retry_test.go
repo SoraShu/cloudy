@@ -189,6 +189,8 @@ func TestRetryErrorPolicy(t *testing.T) {
 		{"no_address", fromSource(music.ErrNoStream), songRetries - 1, true},
 		{"no_address_again", fromSource(music.ErrNoStream), songRetries, false},
 		{"no_source", music.ErrNoSource, 0, false},
+		{"plugin_restarts", music.ErrRestarting, 0, true},
+		{"plugin_restarts_again", music.ErrRestarting, 3, false},
 		{"timeout", context.DeadlineExceeded, 20, true},
 		{"truncated", io.ErrUnexpectedEOF, 20, true},
 		{"cdn", &streamHTTPError{code: 503}, 20, true},
@@ -266,10 +268,15 @@ func TestRetryStalledDownloadTimesOut(t *testing.T) {
 		quietNavigation(t)
 		chunks := make(chan []byte, 2)
 		chunks <- []byte("first")
+		transport := http.DefaultTransport
 		http.DefaultTransport = navigationTransport(func(r *http.Request) (*http.Response, error) {
+			// Only its own download may read what belongs to its bubble.
+			if r.URL.Host != "stall.test" {
+				return transport.RoundTrip(r)
+			}
 			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: &retryBody{ctx: r.Context(), chunks: chunks}, Request: r}, nil
 		})
-		dl := startDownload("https://audio.test/stall", nil, 0, nil, nil, nil)
+		dl := startDownload("https://stall.test/song", nil, 0, nil, nil, nil)
 		defer dl.Close()
 		dl.waitFor(5)
 		time.Sleep(15 * time.Second)
@@ -449,7 +456,9 @@ func TestUnsupportedFormatIsNotCorrupt(t *testing.T) {
 	if !errors.As(err, &unsupported) {
 		t.Fatalf("an unsupported format became %v", err)
 	}
-	if _, ok := openFailure(dl, errors.New("no frames")).(*corruptStream); !ok {
-		t.Fatal("a checksummed copy that will not open did not count as bad")
+	for _, err := range []error{errors.New("no frames"), &UnsupportedError{Format: "FLAC", CutShort: true}} {
+		if _, ok := openFailure(dl, err).(*corruptStream); !ok {
+			t.Errorf("a checksummed copy that will not open (%v) did not count as bad", err)
+		}
 	}
 }
